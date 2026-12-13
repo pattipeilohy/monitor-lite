@@ -18,6 +18,40 @@ Server monitor ringan dan aman berbasis **Rust** untuk Linux. Mengirim alert oto
 - **Anti-spam alert**: mendukung `consecutive_breaches`, `cooldown_secs`, dan `recovery_hysteresis_percent`.
 - **Unit systemd hardened**: tersedia di [deploy/monitorlite.service](deploy/monitorlite.service).
 
+## Bukti Pengukuran Ringan (Benchmark Lokal)
+
+Diukur langsung dari binary `target/release/monitorlite` pada lingkungan `Linux 5.2.0 x86_64` (2 vCPU, RAM 3.9 GiB):
+
+| Metrik | Hasil Nyata | Cara Ukur |
+| :--- | :--- | :--- |
+| **Ukuran binary (release, unstripped)** | **2.46 MiB** (`2,579,120` bytes) | `stat -c '%s bytes' target/release/monitorlite` |
+| **Ukuran binary (setelah `strip`)** | **1.79 MiB** (`1,877,304` bytes) | `strip` pada salinan binary release |
+| **RAM fisik (`VmRSS` / `VmHWM`)** | **~3.7 MiB** (`3,784–3,828 kB`) | `/proc/<pid>/status` saat `--snapshot` |
+| **Waktu CPU per `--snapshot`** | **~3–4 ms** (`~0.001 s` user, `~0.002–0.003 s` sys) | `wait4` / `rusage` (wall time `~0.257 s` karena jeda sampling `/proc/stat`) |
+| **Jumlah thread** | **2** | `/proc/<pid>/status` saat `--snapshot` |
+| **Library dinamis** | Hanya `libc.so.6`, `libm.so.6`, `libgcc_s.so.1` | `ldd target/release/monitorlite` (tanpa runtime Python/Node/JVM & tanpa `libssl`) |
+| **Ukuran source code** | **2,419 baris** (6 file `src/*.rs`, termasuk unit test) | `wc -l src/*.rs` |
+| **Direct dependencies** | **9 crate** | [Cargo.toml](Cargo.toml) |
+
+> Catatan: Angka RAM & CPU di atas diukur dari mode `--snapshot`. Saat berjalan sebagai daemon penuh dengan polling Telegram, penggunaan RAM dapat sedikit lebih tinggi terutama saat `curl` dipanggil sementara untuk request HTTPS.
+
+Contoh cara reproduksi di mesin sendiri:
+
+```bash
+# Ukuran binary
+stat -c '%s bytes' target/release/monitorlite
+
+# Library dinamis yang dibutuhkan
+ldd target/release/monitorlite
+
+# Cek RAM (VmRSS/VmHWM) & thread saat --snapshot berjalan
+./target/release/monitorlite --snapshot > /dev/null &
+PID=$!
+sleep 0.2
+grep -E '^(VmPeak|VmSize|VmHWM|VmRSS|Threads):' /proc/$PID/status
+wait $PID
+```
+
 ## Command Telegram
 
 | Command | Fungsi |
