@@ -1,0 +1,27 @@
+{
+  "telegram": {
+    "bot_token_file": "/etc/monitorlite/bot.token",
+    "allowed_chat_ids": [123456789],
+    "allowed_user_ids": [],
+    "poll_timeout_secs": 25,
+    "http_timeout_secs": 35,
+    "skip_pending_on_start": true,
+    "notify_on_startup": true,
+    "notify_on_shutdown": true
+  },
+  "monitor": {
+    "server_name": null,
+    "check_interval_secs": 30,
+    "report_interval_secs": 0,
+    "disk_mounts": ["/"],
+    "top_limit": 5
+  },
+  "alerts": {
+    "cpu_threshold_percent": 85.0,
+    "memory_threshold_percent": 85.0,
+    "disk_threshold_percent": 85.0,
+    "recovery_hysteresis_percent": 5.0,
+    "cooldown_secs": 300,
+    "consecutive_breaches": 2
+  }
+}

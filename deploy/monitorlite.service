@@ -1,0 +1,33 @@
+[Unit]
+Description=MonitorLite - Secure Rust server monitor for Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=monitorlite
+Group=monitorlite
+ExecStart=/usr/local/bin/monitorlite --config /etc/monitorlite/config.json
+Restart=on-failure
+RestartSec=10
+
+# Hardening systemd
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/monitorlite /proc
+
+[Install]
+WantedBy=multi-user.target
