@@ -1,5 +1,11 @@
 use std::fmt::Write;
+use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
+
+use nix::sys::signal::{self, Signal};
+use nix::unistd::Pid;
+use tokio::process::Command as ProcessCommand;
 
 use crate::config::AlertsConfig;
 use crate::metrics::{
@@ -10,8 +16,9 @@ use crate::telegram::escape_html;
 
 const CPU_COMMAND_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
 const TOP_SERVICES_LIMIT: usize = 10;
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
     Status,
@@ -21,6 +28,7 @@ pub enum Command {
     Network,
     Top,
     Services,
+    Stop(String),
     Uptime,
     Alerts,
     Ping,
@@ -32,7 +40,11 @@ impl Command {
     /// Supports `@botname` suffixes (e.g. `/status@MyServerBot`).
     /// Returns `None` if the text is not a command (does not start with `/`).
     pub fn parse(text: &str) -> Option<Self> {
-        let first_token = text.split_whitespace().next()?;
+        let trimmed = text.trim();
+        let (first_token, rest) = match trimmed.find(char::is_whitespace) {
+            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+            None => (trimmed, ""),
+        };
         if !first_token.starts_with('/') {
             return None;
         }
@@ -50,6 +62,7 @@ impl Command {
             "/net" | "/network" => Self::Network,
             "/top" => Self::Top,
             "/services" | "/apps" => Self::Services,
+            "/stop" | "/kill" => Self::Stop(rest.to_string()),
             "/uptime" => Self::Uptime,
             "/alerts" => Self::Alerts,
             "/ping" => Self::Ping,
@@ -104,6 +117,7 @@ pub async fn handle_command(
             let total_ram = metrics::read_memory().map(|m| m.total_bytes).unwrap_or(0);
             format_services_html(server_name, &services, total_ram)
         }
+        Command::Stop(target) => stop_target(server_name, &target).await,
         Command::Uptime => {
             let up = metrics::read_uptime_secs();
             let load = metrics::read_load_average();
@@ -138,6 +152,7 @@ pub fn format_help(server_name: &str) -> String {
          /net — Statistik jaringan (RX/TX)\n\
          /top — Proses teratas berdasarkan RAM\n\
          /services — 10 service/aplikasi terbesar (RAM)\n\
+         /stop &lt;nama|pid&gt; — Hentikan proses atau service\n\
          /uptime — Uptime server\n\
          /alerts — Threshold &amp; status alert aktif\n\
          /ping — Cek respons bot\n\
@@ -389,7 +404,181 @@ fn format_services_html(
             );
         }
     }
+    let _ = write!(
+        out,
+        "\n💡 Gunakan <code>/stop &lt;nama&gt;</code> untuk menghentikan proses/service."
+    );
     out.trim_end().to_string()
+}
+
+async fn stop_target(server_name: &str, raw_target: &str) -> String {
+    let target = raw_target.trim();
+    if target.is_empty() {
+        return "⚠️ Gunakan: <code>/stop &lt;nama_service_atau_proses&gt;</code> atau <code>/stop &lt;pid&gt;</code>\n\
+                Contoh: <code>/stop ruby</code>, <code>/stop docker.service</code>, <code>/stop 1234</code>"
+            .to_string();
+    }
+
+    if target.chars().all(|c| c.is_ascii_digit()) {
+        return stop_by_pid(server_name, target);
+    }
+
+    if target.ends_with(".service") {
+        return stop_systemd_service(server_name, target).await;
+    }
+
+    stop_by_name(server_name, target)
+}
+
+fn stop_by_pid(server_name: &str, target: &str) -> String {
+    let Ok(pid) = target.parse::<u32>() else {
+        return format!("⚠️ PID tidak valid: <code>{}</code>", escape_html(target));
+    };
+    if pid <= 1 || pid == std::process::id() {
+        return format!(
+            "🚫 PID <code>{}</code> dilindungi dan tidak dapat dihentikan.",
+            pid
+        );
+    }
+    if !Path::new(&format!("/proc/{pid}")).exists() {
+        return format!(
+            "⚠️ <b>{}</b> — Proses PID <code>{}</code> tidak ditemukan.",
+            escape_html(server_name),
+            pid
+        );
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return format!("⚠️ PID di luar jangkauan: <code>{}</code>", pid);
+    };
+    let comm = metrics::read_process_comm(pid).unwrap_or_else(|| "unknown".to_string());
+    match signal::kill(Pid::from_raw(raw_pid), Signal::SIGTERM) {
+        Ok(()) => format!(
+            "🛑 <b>{}</b> — Sinyal <code>SIGTERM</code> dikirim ke <code>{}</code> (PID <code>{}</code>).",
+            escape_html(server_name),
+            escape_html(&comm),
+            pid
+        ),
+        Err(err) => format!(
+            "⚠️ <b>{}</b> — Gagal menghentikan PID <code>{}</code> ({}): <code>{}</code>",
+            escape_html(server_name),
+            pid,
+            escape_html(&comm),
+            escape_html(&err.to_string())
+        ),
+    }
+}
+
+async fn stop_systemd_service(server_name: &str, unit: &str) -> String {
+    if !is_valid_systemd_unit(unit) {
+        return format!(
+            "⚠️ Nama service tidak valid: <code>{}</code>",
+            escape_html(unit)
+        );
+    }
+    if unit == "monitorlite.service" {
+        return "🚫 Service <code>monitorlite.service</code> dilindungi dan tidak dapat dihentikan lewat bot."
+            .to_string();
+    }
+
+    let fut = ProcessCommand::new("systemctl")
+        .arg("stop")
+        .arg(unit)
+        .stdin(Stdio::null())
+        .output();
+
+    match tokio::time::timeout(SYSTEMCTL_TIMEOUT, fut).await {
+        Ok(Ok(output)) if output.status.success() => format!(
+            "🛑 <b>{}</b> — Service <code>{}</code> berhasil dihentikan.",
+            escape_html(server_name),
+            escape_html(unit)
+        ),
+        Ok(Ok(output)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                format!(
+                    "⚠️ <b>{}</b> — Gagal menghentikan <code>{}</code> (exit code {:?}).",
+                    escape_html(server_name),
+                    escape_html(unit),
+                    output.status.code()
+                )
+            } else {
+                let short: String = detail.chars().take(180).collect();
+                format!(
+                    "⚠️ <b>{}</b> — Gagal menghentikan <code>{}</code>: <code>{}</code>",
+                    escape_html(server_name),
+                    escape_html(unit),
+                    escape_html(&short)
+                )
+            }
+        }
+        Ok(Err(err)) => format!(
+            "⚠️ <b>{}</b> — Gagal menjalankan <code>systemctl</code>: <code>{}</code>",
+            escape_html(server_name),
+            escape_html(&err.to_string())
+        ),
+        Err(_) => format!(
+            "⚠️ <b>{}</b> — Timeout menghentikan service <code>{}</code>.",
+            escape_html(server_name),
+            escape_html(unit)
+        ),
+    }
+}
+
+fn stop_by_name(server_name: &str, target: &str) -> String {
+    if target == "monitorlite" {
+        return "🚫 Proses <code>monitorlite</code> dilindungi dan tidak dapat dihentikan lewat bot."
+            .to_string();
+    }
+    let pids = metrics::find_pids_by_service_name(target);
+    if pids.is_empty() {
+        return format!(
+            "⚠️ <b>{}</b> — Proses/service <code>{}</code> tidak ditemukan.",
+            escape_html(server_name),
+            escape_html(target)
+        );
+    }
+
+    let mut stopped = 0usize;
+    let mut failed = 0usize;
+    for pid in &pids {
+        let Ok(raw_pid) = i32::try_from(*pid) else {
+            failed += 1;
+            continue;
+        };
+        match signal::kill(Pid::from_raw(raw_pid), Signal::SIGTERM) {
+            Ok(()) => stopped += 1,
+            Err(_) => failed += 1,
+        }
+    }
+
+    if failed == 0 {
+        format!(
+            "🛑 <b>{}</b> — Sinyal <code>SIGTERM</code> dikirim ke <code>{}</code> ({} proses).",
+            escape_html(server_name),
+            escape_html(target),
+            stopped
+        )
+    } else {
+        format!(
+            "⚠️ <b>{}</b> — <code>{}</code>: {} proses dikirim <code>SIGTERM</code>, {} gagal (cek permission/PID).",
+            escape_html(server_name),
+            escape_html(target),
+            stopped,
+            failed
+        )
+    }
+}
+
+fn is_valid_systemd_unit(name: &str) -> bool {
+    name.ends_with(".service")
+        && name.len() > ".service".len()
+        && name.len() <= 256
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
 }
 
 fn format_alerts_html(
@@ -439,7 +628,50 @@ mod tests {
         assert_eq!(Command::parse("/memory"), Some(Command::Memory));
         assert_eq!(Command::parse("/services"), Some(Command::Services));
         assert_eq!(Command::parse("/apps@MyBot"), Some(Command::Services));
+        assert_eq!(Command::parse("/stop"), Some(Command::Stop(String::new())));
+        assert_eq!(
+            Command::parse("/stop@MyBot ruby"),
+            Some(Command::Stop("ruby".to_string()))
+        );
+        assert_eq!(
+            Command::parse("/stop   npm exec @upsta "),
+            Some(Command::Stop("npm exec @upsta".to_string()))
+        );
+        assert_eq!(
+            Command::parse("/kill docker.service"),
+            Some(Command::Stop("docker.service".to_string()))
+        );
         assert_eq!(Command::parse("/exec ls"), Some(Command::Unknown));
         assert_eq!(Command::parse("hello world"), None);
+    }
+
+    #[test]
+    fn validates_systemd_unit_names() {
+        assert!(is_valid_systemd_unit("docker.service"));
+        assert!(is_valid_systemd_unit("user@1000.service"));
+        assert!(is_valid_systemd_unit("ssh.service"));
+        assert!(!is_valid_systemd_unit(".service"));
+        assert!(!is_valid_systemd_unit("../bad.service"));
+        assert!(!is_valid_systemd_unit("bad/unit.service"));
+        assert!(!is_valid_systemd_unit("bad unit.service"));
+        assert!(!is_valid_systemd_unit("ruby"));
+    }
+
+    #[tokio::test]
+    async fn protects_critical_targets_on_stop() {
+        let pid_one = stop_target("srv", "1").await;
+        assert!(pid_one.contains("dilindungi"));
+
+        let self_pid = stop_target("srv", &std::process::id().to_string()).await;
+        assert!(self_pid.contains("dilindungi"));
+
+        let self_svc = stop_target("srv", "monitorlite.service").await;
+        assert!(self_svc.contains("dilindungi"));
+
+        let self_name = stop_target("srv", "monitorlite").await;
+        assert!(self_name.contains("dilindungi"));
+
+        let empty = stop_target("srv", "   ").await;
+        assert!(empty.contains("/stop"));
     }
 }

@@ -289,17 +289,7 @@ pub fn read_top_services(limit: usize) -> Vec<ServiceStats> {
         if rss_kb == 0 {
             continue;
         }
-        let cgroup = fs::read_to_string(proc_dir.join("cgroup")).ok();
-        let service_name = cgroup
-            .as_deref()
-            .and_then(parse_service_from_cgroup)
-            .unwrap_or_else(|| {
-                fs::read_to_string(proc_dir.join("comm"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "unknown".to_string())
-            });
+        let service_name = resolve_service_name(&proc_dir);
 
         let entry_val = totals.entry(service_name).or_insert((0, 0));
         entry_val.0 = entry_val.0.saturating_add(rss_kb.saturating_mul(1024));
@@ -317,6 +307,63 @@ pub fn read_top_services(limit: usize) -> Vec<ServiceStats> {
     services.sort_by_key(|a| std::cmp::Reverse(a.rss_bytes));
     services.truncate(limit);
     services
+}
+
+/// Finds all active user-space PIDs whose resolved service/process name matches `target`,
+/// excluding PID 1 and the current process.
+pub fn find_pids_by_service_name(target: &str) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let self_pid = std::process::id();
+    let mut pids = Vec::new();
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(status) = fs::read_to_string(proc_dir.join("status")) else {
+            continue;
+        };
+        if parse_vm_rss_kb(&status).is_none_or(|rss| rss == 0) {
+            continue;
+        }
+        if resolve_service_name(&proc_dir) == target {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
+
+/// Reads `/proc/<pid>/comm` for a given PID if readable.
+pub fn read_process_comm(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_service_name(proc_dir: &Path) -> String {
+    let cgroup = fs::read_to_string(proc_dir.join("cgroup")).ok();
+    cgroup
+        .as_deref()
+        .and_then(parse_service_from_cgroup)
+        .unwrap_or_else(|| {
+            fs::read_to_string(proc_dir.join("comm"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string())
+        })
 }
 
 /// Extracts a systemd `.service` unit name from `/proc/<pid>/cgroup` when the

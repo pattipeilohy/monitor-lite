@@ -63,6 +63,7 @@ wait $PID
 | `/net` | Counter RX/TX jaringan (tanpa loopback) |
 | `/top` | Proses teratas berdasarkan penggunaan RAM (RSS) |
 | `/services` | 10 service/aplikasi terbesar berdasarkan total RAM (alias `/apps`) |
+| `/stop <nama\|pid>` | Menghentikan proses (SIGTERM) atau systemd `.service` (`systemctl stop`) (alias `/kill`) |
 | `/uptime` | Uptime & load average |
 | `/alerts` | Konfigurasi threshold & alert yang sedang aktif |
 | `/ping` | Cek respons bot |
