@@ -352,6 +352,39 @@ pub fn read_process_comm(pid: u32) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub fn service_name_of(pid: u32) -> String {
+    resolve_service_name(Path::new(&format!("/proc/{pid}")))
+}
+
+/// ID container Docker tempat `pid` berjalan, bila ada.
+pub fn container_id_of(pid: u32) -> Option<String> {
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    parse_container_id(&cgroup)
+}
+
+/// Mengenali `/docker/<id>` (cgroupfs) dan `docker-<id>.scope` (systemd).
+pub fn parse_container_id(cgroup: &str) -> Option<String> {
+    cgroup.lines().find_map(|line| {
+        let mut segments = line.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            let id = if segment == "docker" {
+                segments.peek().copied()
+            } else {
+                segment
+                    .strip_prefix("docker-")
+                    .and_then(|s| s.strip_suffix(".scope"))
+            };
+            if let Some(id) = id
+                && id.len() == 64
+                && id.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Some(id.to_string());
+            }
+        }
+        None
+    })
+}
+
 fn resolve_service_name(proc_dir: &Path) -> String {
     let cgroup = fs::read_to_string(proc_dir.join("cgroup")).ok();
     cgroup
@@ -665,6 +698,18 @@ Inter-|   Receive                                                |  Transmit
 
         let cg_none = "0::/user.slice/user-0.slice/session-1.scope\n";
         assert_eq!(parse_service_from_cgroup(cg_none), None);
+    }
+
+    #[test]
+    fn extracts_container_id_from_cgroup() {
+        let id = "2281b49ef7e15eab89ed154a27676af12d2c2709ff0167f2b3e101b43a35f87a";
+        for cg in [
+            format!("5:name=systemd:/docker/{id}\n"),
+            format!("0::/system.slice/docker-{id}.scope\n"),
+        ] {
+            assert_eq!(parse_container_id(&cg).as_deref(), Some(id));
+        }
+        assert_eq!(parse_container_id("0::/system.slice/docker.service\n"), None);
     }
 
     #[test]

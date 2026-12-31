@@ -1,6 +1,6 @@
 use std::fmt::Write;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use nix::sys::signal::{self, Signal};
@@ -17,7 +17,8 @@ use crate::telegram::escape_html;
 const CPU_COMMAND_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
 const TOP_SERVICES_LIMIT: usize = 10;
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(15);
-const STOP_VERIFY_DELAY: Duration = Duration::from_millis(400);
+// Supervisor (supervisord, Docker, systemd) butuh >1 detik untuk menghidupkan ulang.
+const STOP_VERIFY_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -162,6 +163,7 @@ pub fn format_help(server_name: &str) -> String {
          /services — 10 service/aplikasi terbesar (RAM)\n\
          /stop &lt;nama|pid&gt; — Hentikan proses (SIGTERM) atau service\n\
          /kill &lt;nama|pid&gt; — Paksa hentikan proses (SIGKILL)\n\
+         /stop docker:&lt;nama&gt; — Hentikan container Docker\n\
          /uptime — Uptime server\n\
          /alerts — Threshold &amp; status alert aktif\n\
          /ping — Cek respons bot\n\
@@ -430,12 +432,16 @@ async fn stop_target(server_name: &str, raw_target: &str, force: bool) -> String
         );
     }
 
+    if let Some(container) = target.strip_prefix("docker:") {
+        return stop_container(server_name, container, force).await;
+    }
+
     if target.chars().all(|c| c.is_ascii_digit()) {
         return stop_by_pid(server_name, target, force).await;
     }
 
     if target.ends_with(".service") {
-        return stop_systemd_service(server_name, target).await;
+        return stop_systemd_service(server_name, target, force).await;
     }
 
     stop_by_name(server_name, target, force).await
@@ -466,6 +472,11 @@ async fn stop_by_pid(server_name: &str, target: &str, force: bool) -> String {
     let sig = if force { Signal::SIGKILL } else { Signal::SIGTERM };
     let sig_label = if force { "SIGKILL" } else { "SIGTERM" };
 
+    // Dicatat sebelum sinyal: dipakai untuk mendeteksi proses pengganti.
+    let name = metrics::service_name_of(pid);
+    let before = metrics::find_pids_by_service_name(&name);
+    let container = metrics::container_id_of(pid);
+
     if let Err(err) = signal::kill(Pid::from_raw(raw_pid), sig) {
         return format!(
             "⚠️ <b>{}</b> — Gagal menghentikan PID <code>{}</code> ({}): <code>{}</code>",
@@ -495,6 +506,17 @@ async fn stop_by_pid(server_name: &str, target: &str, force: bool) -> String {
                 pid
             )
         }
+    } else if metrics::find_pids_by_service_name(&name)
+        .iter()
+        .any(|p| !before.contains(p))
+    {
+        format!(
+            "🔄 <b>{}</b> — <code>{}</code> (PID <code>{}</code>) sempat mati, namun otomatis dijalankan ulang.{}",
+            escape_html(server_name),
+            escape_html(&comm),
+            pid,
+            container_hint(container.as_deref()).await
+        )
     } else {
         format!(
             "🛑 <b>{}</b> — <code>{}</code> (PID <code>{}</code>) berhasil dihentikan (<code>{}</code>).",
@@ -506,7 +528,7 @@ async fn stop_by_pid(server_name: &str, target: &str, force: bool) -> String {
     }
 }
 
-async fn stop_systemd_service(server_name: &str, unit: &str) -> String {
+async fn stop_systemd_service(server_name: &str, unit: &str, force: bool) -> String {
     if !is_valid_systemd_unit(unit) {
         return format!(
             "⚠️ Nama service tidak valid: <code>{}</code>",
@@ -518,13 +540,12 @@ async fn stop_systemd_service(server_name: &str, unit: &str) -> String {
             .to_string();
     }
 
-    let fut = ProcessCommand::new("systemctl")
-        .arg("stop")
-        .arg(unit)
-        .stdin(Stdio::null())
-        .output();
+    if force {
+        // Gagal di sini tidak fatal: hasil akhirnya ditentukan oleh `stop` di bawah.
+        let _ = run("systemctl", &["kill", "--signal=SIGKILL", unit]).await;
+    }
 
-    match tokio::time::timeout(SYSTEMCTL_TIMEOUT, fut).await {
+    match run("systemctl", &["stop", unit]).await {
         Ok(Ok(output)) if output.status.success() => format!(
             "🛑 <b>{}</b> — Service <code>{}</code> berhasil dihentikan.",
             escape_html(server_name),
@@ -563,6 +584,83 @@ async fn stop_systemd_service(server_name: &str, unit: &str) -> String {
     }
 }
 
+async fn run(
+    program: &str,
+    args: &[&str],
+) -> Result<std::io::Result<Output>, tokio::time::error::Elapsed> {
+    let fut = ProcessCommand::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(SYSTEMCTL_TIMEOUT, fut).await
+}
+
+async fn is_unit_active(unit: &str) -> bool {
+    matches!(
+        run("systemctl", &["is-active", "--quiet", unit]).await,
+        Ok(Ok(out)) if out.status.success()
+    )
+}
+
+/// Saran menghentikan container bila proses yang respawn berada di dalam Docker.
+async fn container_hint(id: Option<&str>) -> String {
+    let Some(id) = id else {
+        return String::new();
+    };
+    let format = "{{.Name}}";
+    let name = match run("docker", &["inspect", "--format", format, id]).await {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_start_matches('/')
+            .to_string(),
+        _ => id.chars().take(12).collect(),
+    };
+    format!(
+        "\nProses ini ada di container Docker. Untuk mematikannya (seluruh container ikut berhenti): <code>/stop docker:{}</code>",
+        escape_html(&name)
+    )
+}
+
+async fn stop_container(server_name: &str, name: &str, force: bool) -> String {
+    if !is_valid_container_name(name) {
+        return format!(
+            "⚠️ Nama container tidak valid: <code>{}</code>",
+            escape_html(name)
+        );
+    }
+    // `docker stop`/`kill` manual tidak di-restart oleh restart policy.
+    let action = if force { "kill" } else { "stop" };
+    let detail = match run("docker", &[action, name]).await {
+        Ok(Ok(out)) if out.status.success() => {
+            return format!(
+                "🛑 <b>{}</b> — Container <code>{}</code> berhasil dihentikan (<code>docker {}</code>).",
+                escape_html(server_name),
+                escape_html(name),
+                action
+            );
+        }
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => "timeout".to_string(),
+    };
+    let short: String = detail.chars().take(180).collect();
+    format!(
+        "⚠️ <b>{}</b> — Gagal menghentikan container <code>{}</code>: <code>{}</code>",
+        escape_html(server_name),
+        escape_html(name),
+        escape_html(&short)
+    )
+}
+
+fn is_valid_container_name(name: &str) -> bool {
+    name.len() <= 128
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 async fn stop_by_name(server_name: &str, target: &str, force: bool) -> String {
     if target == "monitorlite" {
         return "🚫 Proses <code>monitorlite</code> dilindungi dan tidak dapat dihentikan lewat bot."
@@ -570,6 +668,10 @@ async fn stop_by_name(server_name: &str, target: &str, force: bool) -> String {
     }
     let pids = metrics::find_pids_by_service_name(target);
     if pids.is_empty() {
+        let unit = format!("{target}.service");
+        if is_valid_systemd_unit(&unit) && is_unit_active(&unit).await {
+            return stop_systemd_service(server_name, &unit, force).await;
+        }
         return format!(
             "⚠️ <b>{}</b> — Proses/service <code>{}</code> tidak ditemukan.",
             escape_html(server_name),
@@ -579,6 +681,7 @@ async fn stop_by_name(server_name: &str, target: &str, force: bool) -> String {
 
     let sig = if force { Signal::SIGKILL } else { Signal::SIGTERM };
     let sig_label = if force { "SIGKILL" } else { "SIGTERM" };
+    let container = pids.iter().find_map(|&pid| metrics::container_id_of(pid));
     let mut signaled = Vec::new();
     let mut failed = 0usize;
     for &pid in &pids {
@@ -636,11 +739,12 @@ async fn stop_by_name(server_name: &str, target: &str, force: bool) -> String {
         }
     } else if respawned > 0 {
         format!(
-            "🔄 <b>{}</b> — <code>{}</code> sempat dihentikan ({} proses), namun otomatis dijalankan ulang oleh supervisor/container ({} proses baru).",
+            "🔄 <b>{}</b> — <code>{}</code> sempat dihentikan ({} proses), namun otomatis dijalankan ulang oleh supervisor/container ({} proses baru).{}",
             escape_html(server_name),
             escape_html(target),
             signaled.len(),
-            respawned
+            respawned,
+            container_hint(container.as_deref()).await
         )
     } else if failed > 0 {
         format!(
@@ -762,6 +866,14 @@ mod tests {
         assert!(!is_valid_systemd_unit("bad/unit.service"));
         assert!(!is_valid_systemd_unit("bad unit.service"));
         assert!(!is_valid_systemd_unit("ruby"));
+    }
+
+    #[test]
+    fn validates_container_names() {
+        assert!(is_valid_container_name("ekinerja-onlyoffice"));
+        assert!(!is_valid_container_name(""));
+        assert!(!is_valid_container_name("--all"));
+        assert!(!is_valid_container_name("a b"));
     }
 
     #[tokio::test]

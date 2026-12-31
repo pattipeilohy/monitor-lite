@@ -64,7 +64,8 @@ wait $PID
 | `/top` | Proses teratas berdasarkan penggunaan RAM (RSS) |
 | `/services` | 10 service/aplikasi terbesar berdasarkan total RAM (alias `/apps`) |
 | `/stop <nama\|pid>` | Menghentikan proses (`SIGTERM`) atau systemd `.service` (`systemctl stop`) |
-| `/kill <nama\|pid>` | Paksa hentikan proses (`SIGKILL`) |
+| `/kill <nama\|pid>` | Paksa hentikan proses atau service (`SIGKILL`) |
+| `/stop docker:<nama>` | Menghentikan container (`docker stop`; `/kill` memakai `docker kill`) |
 | `/uptime` | Uptime & load average |
 | `/alerts` | Konfigurasi threshold & alert yang sedang aktif |
 | `/ping` | Cek respons bot |
