@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::path::Path;
 use std::process::{Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
@@ -13,9 +13,13 @@ use crate::metrics::{
 };
 use crate::monitor::AlertStateSnapshot;
 use crate::telegram::escape_html;
+use crate::usage::{self, UsageReport};
 
 const CPU_COMMAND_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
 const TOP_SERVICES_LIMIT: usize = 10;
+const TOP_PATHS_LIMIT: usize = 5;
+// Harus di bawah DISK_COMMAND_TIMEOUT milik hub.
+const DISK_SCAN_BUDGET: Duration = Duration::from_secs(30);
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(15);
 // Supervisor (supervisord, Docker, systemd) butuh >1 detik untuk menghidupkan ulang.
 const STOP_VERIFY_DELAY: Duration = Duration::from_secs(3);
@@ -27,6 +31,7 @@ pub enum Command {
     Cpu,
     Memory,
     Disk,
+    Security,
     Network,
     Top,
     Services,
@@ -71,6 +76,7 @@ impl Command {
             "/cpu" => Self::Cpu,
             "/mem" | "/memory" => Self::Memory,
             "/disk" => Self::Disk,
+            "/security" | "/ip" => Self::Security,
             "/net" | "/network" => Self::Network,
             "/top" => Self::Top,
             "/services" | "/apps" => Self::Services,
@@ -136,8 +142,20 @@ pub async fn handle_command(
         },
         Command::Disk => {
             let disks = metrics::read_disks(mounts);
-            format_disks_html(server_name, &disks)
+            let scanned: Vec<String> = disks.iter().map(|d| d.mount.clone()).collect();
+            // Menelusuri filesystem itu lambat, jadi jangan menahan runtime.
+            let reports = tokio::task::spawn_blocking(move || {
+                let deadline = Instant::now() + DISK_SCAN_BUDGET;
+                scanned
+                    .iter()
+                    .map(|m| usage::top_paths(m, TOP_PATHS_LIMIT, deadline))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            format_disks_html(server_name, &disks, &reports)
         }
+        Command::Security => crate::security::report(server_name).await,
         Command::Network => match metrics::read_network() {
             Ok(net) => format_network_html(server_name, &net),
             Err(err) => format_error("network", &err.to_string()),
@@ -182,8 +200,9 @@ pub fn format_help(server_name: &str) -> String {
          /status — Ringkasan lengkap server\n\
          /cpu — Penggunaan CPU &amp; load average\n\
          /mem — Penggunaan RAM &amp; Swap\n\
-         /disk — Penggunaan disk per mount\n\
+         /disk — Penggunaan disk &amp; 5 path terbesar\n\
          /net — Statistik jaringan (RX/TX)\n\
+         /security — IP terhubung, port terbuka &amp; login SSH\n\
          /top — Proses teratas berdasarkan RAM\n\
          /services — 10 service/aplikasi terbesar (RAM)\n\
          /stop &lt;nama|pid&gt; — Hentikan proses (SIGTERM) atau service\n\
@@ -353,7 +372,11 @@ fn format_memory_html(server_name: &str, mem: MemoryStats) -> String {
     out
 }
 
-fn format_disks_html(server_name: &str, disks: &[DiskStats]) -> String {
+fn format_disks_html(
+    server_name: &str,
+    disks: &[DiskStats],
+    reports: &[UsageReport],
+) -> String {
     if disks.is_empty() {
         return format!(
             "💽 <b>{} — Disk</b>\nTidak ada mount disk yang bisa dibaca.",
@@ -361,7 +384,7 @@ fn format_disks_html(server_name: &str, disks: &[DiskStats]) -> String {
         );
     }
     let mut out = format!("💽 <b>{} — Disk</b>\n", escape_html(server_name));
-    for d in disks {
+    for (i, d) in disks.iter().enumerate() {
         let _ = writeln!(
             out,
             "• <code>{}</code>: <code>{:.1}%</code>\n  Used: {} | Free: {} | Total: {}",
@@ -371,8 +394,36 @@ fn format_disks_html(server_name: &str, disks: &[DiskStats]) -> String {
             format_bytes(d.available_bytes),
             format_bytes(d.total_bytes)
         );
+        if let Some(report) = reports.get(i) {
+            write_usage(&mut out, report);
+        }
     }
     out.trim_end().to_string()
+}
+
+fn write_usage(out: &mut String, report: &UsageReport) {
+    if !report.top.is_empty() {
+        let _ = writeln!(out, "  <b>Path terbesar:</b>");
+        for (n, p) in report.top.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "  {}. <code>{}</code> — {}",
+                n + 1,
+                escape_html(&p.path.to_string_lossy()),
+                format_bytes(p.bytes)
+            );
+        }
+    }
+    if report.unreadable > 0 {
+        let _ = writeln!(
+            out,
+            "  ⚠️ {} direktori tidak bisa dibaca, jadi tidak terhitung.",
+            report.unreadable
+        );
+    }
+    if report.timed_out {
+        let _ = writeln!(out, "  ⚠️ Batas waktu pindai habis; hasil hanya sebagian.");
+    }
 }
 
 fn format_network_html(server_name: &str, net: &[metrics::NetInterfaceStats]) -> String {
@@ -815,7 +866,7 @@ fn is_valid_systemd_unit(name: &str) -> bool {
     name.ends_with(".service")
         && name.len() > ".service".len()
         && name.len() <= 256
-        && !name.starts_with('.')
+        && !name.starts_with(['.', '-'])
         && !name.contains("..")
         && name
             .chars()
@@ -907,6 +958,7 @@ mod tests {
         assert!(is_valid_systemd_unit("user@1000.service"));
         assert!(is_valid_systemd_unit("ssh.service"));
         assert!(!is_valid_systemd_unit(".service"));
+        assert!(!is_valid_systemd_unit("-Hevil.service"));
         assert!(!is_valid_systemd_unit("../bad.service"));
         assert!(!is_valid_systemd_unit("bad/unit.service"));
         assert!(!is_valid_systemd_unit("bad unit.service"));

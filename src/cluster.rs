@@ -10,7 +10,7 @@ use std::fmt::Write;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -37,6 +37,8 @@ const RESULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Jeda wajar antara dua long-poll sebelum agent dianggap offline.
 const ONLINE_GRACE: Duration = Duration::from_secs(15);
 const READ_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// `/disk` menelusuri filesystem, yang lambat di disk tertentu.
+const DISK_COMMAND_TIMEOUT: Duration = Duration::from_secs(40);
 /// `/kill` pada service bisa menjalankan dua `systemctl` berurutan (15 detik masing-masing).
 const STOP_COMMAND_TIMEOUT: Duration = Duration::from_secs(50);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,6 +47,18 @@ const MAX_CONNECTIONS: usize = 512;
 const MAX_BACKOFF_SECS: u64 = 30;
 /// Job internal untuk panel web. Tanpa `/`, jadi tidak bisa dipanggil dari Telegram.
 pub const METRICS_JOB: &str = "metrics";
+
+/// Sidik jari binary yang sedang berjalan (FNV-1a). Dua build dengan nomor versi
+/// sama tetap bisa dibedakan. Kosong bila binary tidak bisa dibaca.
+static BUILD_ID: LazyLock<String> = LazyLock::new(|| {
+    let Ok(binary) = std::fs::read("/proc/self/exe") else {
+        return String::new();
+    };
+    let hash = binary.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{:08x}", hash >> 32)
+});
 
 /// Semua yang dibutuhkan untuk menjalankan command di server ini.
 #[derive(Debug)]
@@ -88,6 +102,8 @@ impl Local {
         let limits = &self.config.alerts;
         let states = self.alert_states.read().await;
         serde_json::to_string(&ServerMetrics {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            build: BUILD_ID.clone(),
             uptime_secs: snap.uptime_secs,
             cpu_percent: snap.cpu_percent,
             load: [snap.load.one, snap.load.five, snap.load.fifteen],
@@ -120,6 +136,11 @@ impl Local {
 /// Metrik terstruktur untuk panel web.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ServerMetrics {
+    /// Kosong bila agent masih versi lama yang belum melaporkannya.
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    build: String,
     uptime_secs: u64,
     cpu_percent: f64,
     load: [f64; 3],
@@ -528,6 +549,7 @@ fn format_hub_help() -> String {
      /mem [server] — Penggunaan RAM &amp; Swap\n\
      /disk [server] — Penggunaan disk per mount\n\
      /net [server] — Statistik jaringan (RX/TX)\n\
+     /security [server] — IP terhubung, port terbuka &amp; login SSH\n\
      /top [server] — Proses teratas berdasarkan RAM\n\
      /services [server] — 10 service/aplikasi terbesar (RAM)\n\
      /uptime [server] — Uptime server\n\
@@ -581,14 +603,14 @@ pub async fn run_on(hub: &Hub, local: &Local, server: &str, command: &str) -> St
         return String::new();
     };
     let is_stop = matches!(cmd, Command::Stop { .. });
+    let timeout = match cmd {
+        Command::Stop { .. } => STOP_COMMAND_TIMEOUT,
+        Command::Disk => DISK_COMMAND_TIMEOUT,
+        _ => READ_COMMAND_TIMEOUT,
+    };
     let outcome = if server == local.server_name.as_str() {
         Outcome::Reply(local.run(cmd).await)
     } else {
-        let timeout = if is_stop {
-            STOP_COMMAND_TIMEOUT
-        } else {
-            READ_COMMAND_TIMEOUT
-        };
         hub.dispatch(server, command, timeout).await
     };
     let name = escape_html(server);
@@ -1016,6 +1038,21 @@ mod tests {
         assert_eq!(post(TOKEN, "db1").await?.0, 403);
         assert!(!hub.lock().agents["web1"].is_online());
 
+        let code = web.test_update_code(&url)?;
+        let fetch = |path: String| {
+            std::process::Command::new("curl")
+                .args(["-fsS", "--max-time", "5", &path])
+                .output()
+        };
+        let link = format!("{url}/update/{code}");
+        let script = tokio::task::spawn_blocking(move || fetch(link)).await??;
+        let script = String::from_utf8(script.stdout)?;
+        assert!(script.contains(&format!("{url}/update/{code}/monitorlite")), "{script}");
+        assert!(!script.contains(TOKEN));
+        let bad = format!("{url}/update/salah");
+        let bad = tokio::task::spawn_blocking(move || fetch(bad)).await??;
+        assert!(!bad.status.success());
+
         let agent = tokio::spawn(run_agent(
             url,
             SecretString::new(TOKEN.into()),
@@ -1046,6 +1083,8 @@ mod tests {
         let reply = hub.request("web1", METRICS_JOB, RESULT_TIMEOUT).await;
         let metrics: ServerMetrics = serde_json::from_str(&reply.unwrap_or_default())?;
         assert!(metrics.memory_total > 0);
+        assert_eq!(metrics.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(metrics.build.len(), 8);
 
         // Agent mati: koneksi yang putus harus segera terdeteksi hub.
         agent.abort();

@@ -3,7 +3,9 @@ mod commands;
 mod config;
 mod metrics;
 mod monitor;
+mod security;
 mod telegram;
+mod usage;
 mod web;
 
 use std::path::PathBuf;
@@ -14,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tokio::sync::{RwLock, watch};
 
+use crate::security::SecurityWatch;
 use crate::cluster::{Hub, Local};
 use crate::commands::{Command, format_snapshot_html, format_snapshot_plain};
 use crate::config::{ClusterMode, Config, validate_server_name};
@@ -195,6 +198,7 @@ async fn run_monitor_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut engine = AlertEngine::new();
+    let mut security = SecurityWatch::new();
     let mut prev_cpu = metrics::read_cpu_times().ok();
     let interval = Duration::from_secs(config.monitor.check_interval_secs);
     let mut ticker = tokio::time::interval(interval);
@@ -243,6 +247,12 @@ async fn run_monitor_loop(
 
                 for event in events {
                     let msg = format_alert_event_html(&server_name, &event);
+                    client
+                        .broadcast_html(config.telegram.allowed_chat_ids.iter().copied(), &msg)
+                        .await;
+                }
+
+                if let Some(msg) = security.check(&server_name).await {
                     client
                         .broadcast_html(config.telegram.allowed_chat_ids.iter().copied(), &msg)
                         .await;

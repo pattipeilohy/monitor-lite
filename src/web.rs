@@ -1,4 +1,4 @@
-//! Panel web di hub: pantau semua server dan tambah agent dengan satu perintah.
+//! Panel web di hub: pantau semua server, serta tambah dan update agent dengan satu perintah.
 //!
 //! Sengaja tidak menyediakan `/stop` dan `/kill`; keduanya hanya lewat Telegram.
 
@@ -27,6 +27,7 @@ use crate::config::{SecretString, validate_hub_url, validate_server_name};
 const SESSION_COOKIE: &str = "monitorlite_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const INSTALL_TTL: Duration = Duration::from_secs(15 * 60);
+const UPDATE_TTL: Duration = Duration::from_secs(15 * 60);
 const METRICS_CACHE: Duration = Duration::from_secs(4);
 const METRICS_TIMEOUT: Duration = Duration::from_secs(6);
 const LOGIN_FAILURE_DELAY: Duration = Duration::from_secs(1);
@@ -49,6 +50,8 @@ pub struct Web {
     hub: Arc<Hub>,
     sessions: Mutex<HashMap<String, Instant>>,
     installs: Mutex<HashMap<String, Install>>,
+    /// Kode update -> (skrip, kedaluwarsa). Tanpa rahasia, dan bisa dipakai banyak agent.
+    updates: Mutex<HashMap<String, (String, Instant)>>,
     /// Dikunci selama pengambilan agar banyak tab tidak menggandakan beban agent.
     metrics: tokio::sync::Mutex<MetricsCache>,
 }
@@ -67,6 +70,11 @@ struct ViewBody {
 #[derive(Deserialize)]
 struct AddBody {
     name: String,
+    origin: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateBody {
     origin: String,
 }
 
@@ -124,6 +132,7 @@ impl Web {
             hub,
             sessions: Mutex::new(HashMap::new()),
             installs: Mutex::new(HashMap::new()),
+            updates: Mutex::new(HashMap::new()),
             metrics: tokio::sync::Mutex::new(None),
         }
     }
@@ -165,7 +174,10 @@ impl Web {
                 "/api/servers" => error(StatusCode::UNAUTHORIZED, "Silakan masuk."),
                 _ => match path.strip_prefix("/install/") {
                     Some(rest) => self.install(rest).await,
-                    None => text_response(StatusCode::NOT_FOUND, "not found"),
+                    None => match path.strip_prefix("/update/") {
+                        Some(rest) => self.update(rest).await,
+                        None => text_response(StatusCode::NOT_FOUND, "not found"),
+                    },
                 },
             };
         }
@@ -190,6 +202,10 @@ impl Web {
             },
             "/api/agents" => match read_json(req).await {
                 Some(body) => self.add(&body),
+                None => bad_request(),
+            },
+            "/api/update" => match read_json::<UpdateBody>(req).await {
+                Some(body) => self.create_update(&body.origin),
                 None => bad_request(),
             },
             "/api/agents/remove" => match read_json(req).await {
@@ -425,22 +441,65 @@ impl Web {
             ))
     }
 
+    fn create_update(&self, origin: &str) -> HttpResponse {
+        let Some(url) = self.public_url(origin) else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Buka panel lewat IP Tailscale hub, bukan localhost, agar alamatnya bisa dipakai server lain.",
+            );
+        };
+        match self.add_update(&url) {
+            Ok(code) => ok(&json!({ "command": format!("curl -fsS {url}/update/{code} | sudo sh") })),
+            Err(err) => internal(&err),
+        }
+    }
+
+    fn add_update(&self, url: &str) -> std::io::Result<String> {
+        let code = random_hex()?;
+        let script = include_str!("web/update.sh")
+            .replace("@ARCH@", std::env::consts::ARCH)
+            .replace("@URL@", url)
+            .replace("@CODE@", &code);
+        let now = Instant::now();
+        let mut updates = lock(&self.updates);
+        updates.retain(|_, (_, expires)| *expires > now);
+        updates.insert(code.clone(), (script, now + UPDATE_TTL));
+        Ok(code)
+    }
+
+    async fn update(&self, rest: &str) -> HttpResponse {
+        let (code, file) = rest.split_once('/').unwrap_or((rest, ""));
+        let script = lock(&self.updates)
+            .get(code)
+            .filter(|(_, expires)| *expires > Instant::now())
+            .map(|(script, _)| script.clone());
+        download(script, file).await
+    }
+
     async fn install(&self, rest: &str) -> HttpResponse {
         let (code, file) = rest.split_once('/').unwrap_or((rest, ""));
         let script = lock(&self.installs)
             .get(code)
             .filter(|i| i.expires > Instant::now())
             .map(|i| i.script.clone());
-        match (script, file) {
-            (Some(script), "") => {
-                response(StatusCode::OK, "text/x-shellscript", script.into_bytes())
-            }
-            // Hub membagikan binary-nya sendiri, jadi versinya selalu sama.
-            (Some(_), "monitorlite") => match tokio::fs::read("/proc/self/exe").await {
-                Ok(bin) => response(StatusCode::OK, "application/octet-stream", bin),
-                Err(err) => internal(&err),
-            },
-            _ => text_response(StatusCode::NOT_FOUND, "install link expired or unknown"),
-        }
+        download(script, file).await
+    }
+
+    #[cfg(test)]
+    pub fn test_update_code(&self, url: &str) -> std::io::Result<String> {
+        self.add_update(url)
+    }
+}
+
+/// `script` hanya ada bila kodenya masih berlaku.
+async fn download(script: Option<String>, file: &str) -> HttpResponse {
+    match (script, file) {
+        (Some(script), "") => response(StatusCode::OK, "text/x-shellscript", script.into_bytes()),
+        // Hub membagikan binary-nya sendiri, jadi versinya selalu sama.
+        (Some(_), "monitorlite") => match tokio::fs::read("/proc/self/exe").await {
+            Ok(bin) => response(StatusCode::OK, "application/octet-stream", bin),
+            Err(err) => internal(&err),
+        },
+        _ => text_response(StatusCode::NOT_FOUND, "link expired or unknown"),
     }
 }

@@ -27,6 +27,7 @@
     </div>
     <div class="actions">
       <button id="add-open" class="primary">Tambah server</button>
+      <button id="update-open">Update agent</button>
       <button id="logout">Keluar</button>
     </div>
   </header>
@@ -55,6 +56,17 @@
       <button id="add-copy" class="primary">Salin</button>
       <button type="button" data-close>Tutup</button>
     </div>
+  </div>
+</dialog>
+
+<dialog id="update">
+  <h2>Update agent</h2>
+  <p>Jalankan di setiap server agent:</p>
+  <textarea id="update-command" readonly rows="3" aria-label="Perintah update"></textarea>
+  <p class="muted">Berlaku 15 menit. Memasang versi yang sama dengan hub; config dan token tidak diubah.</p>
+  <div class="actions">
+    <button id="update-copy" class="primary">Salin</button>
+    <button type="button" data-close>Tutup</button>
   </div>
 </dialog>
 

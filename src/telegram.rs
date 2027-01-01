@@ -198,6 +198,7 @@ pub async fn curl_post(
 
     let mut child = Command::new("curl")
         .args([
+            "-q",
             "--silent",
             "--show-error",
             "--no-buffer",
@@ -308,6 +309,11 @@ fn truncate_for_telegram(text: &str) -> String {
     let suffix = "\n…(truncated)";
     let keep = MAX_TELEGRAM_MESSAGE_LEN.saturating_sub(suffix.chars().count());
     let mut out: String = text.chars().take(keep).collect();
+    // Tag HTML selalu dibuka dan ditutup di baris yang sama; memotong di tengah
+    // tag membuat Telegram menolak seluruh pesan.
+    if let Some(end) = out.rfind('\n') {
+        out.truncate(end);
+    }
     out.push_str(suffix);
     out
 }
@@ -345,5 +351,12 @@ mod tests {
         let truncated = truncate_for_telegram(&big);
         assert!(truncated.chars().count() <= MAX_TELEGRAM_MESSAGE_LEN);
         assert!(truncated.ends_with("(truncated)"));
+
+        let lines = "<code>x</code>\n".repeat(1000);
+        let truncated = truncate_for_telegram(&lines);
+        assert_eq!(
+            truncated.matches("<code>").count(),
+            truncated.matches("</code>").count()
+        );
     }
 }

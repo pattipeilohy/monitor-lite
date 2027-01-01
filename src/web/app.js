@@ -74,18 +74,31 @@ function createMetric() {
 function createRow(name) {
   const li = el('li');
   const who = el('div', 'who');
-  const state = el('div', 'state');
-  who.append(el('div', 'name', name), state);
+  const state = el('div', 'state'), version = el('div', 'state');
+  who.append(el('div', 'name', name), state, version);
   const cpu = createMetric(), mem = createMetric(), disk = createMetric();
   const button = el('button', '', 'Detail');
   button.setAttribute('aria-label', `Detail ${name}`);
   button.addEventListener('click', () => openDetail(name));
   li.append(who, cpu('CPU', 0, 101, ''), mem('RAM', 0, 101, ''), disk('Disk', 0, 101, ''), button);
-  return { li, state, cpu, mem, disk };
+  return { li, state, version, cpu, mem, disk };
 }
 
-function updateRow(row, s) {
+// Beda sidik jari dari hub berarti binary-nya beda, walau nomor versinya sama.
+function isOutdated(s, hub) {
   const m = s.metrics;
+  return Boolean(!s.hub && m && hub && hub.build && m.build !== hub.build);
+}
+
+function versionText(m) {
+  return m.version ? `v${m.version} (${m.build || '?'})` : 'versi lama';
+}
+
+function updateRow(row, s, hub) {
+  const m = s.metrics;
+  const outdated = isOutdated(s, hub);
+  row.version.textContent = m ? `${versionText(m)}${outdated ? ' — ⚠ beda dari hub' : ''}` : '';
+  row.version.classList.toggle('bad', outdated);
   row.li.classList.toggle('off', !m);
   row.state.classList.toggle('bad', !s.online || !m || m.alerts.length > 0);
   if (!s.online) {
@@ -117,10 +130,11 @@ async function refresh() {
     for (const [name, row] of rows) {
       if (!names.has(name)) { row.li.remove(); rows.delete(name); }
     }
+    const hub = servers.find((s) => s.hub)?.metrics;
     servers.forEach((s, i) => {
       let row = rows.get(s.name);
       if (!row) { row = createRow(s.name); rows.set(s.name, row); }
-      updateRow(row, s);
+      updateRow(row, s, hub);
       const at = $('servers').children[i];
       if (at !== row.li) $('servers').insertBefore(row.li, at || null);
       row.hub = s.hub;
@@ -129,7 +143,9 @@ async function refresh() {
         pendingAdd = null;
       }
     });
-    $('summary').textContent = `${servers.filter((s) => s.online).length} dari ${servers.length} server online`;
+    const outdated = servers.filter((s) => isOutdated(s, hub)).length;
+    $('summary').textContent = `${servers.filter((s) => s.online).length} dari ${servers.length} server online`
+      + (outdated ? `, ${outdated} perlu update` : '');
   } catch (err) {
     $('panel-error').textContent = err.message;
   }
@@ -226,10 +242,25 @@ $('add-form').addEventListener('submit', async (e) => {
   }
 });
 
-$('add-copy').addEventListener('click', () => {
+function copyFrom(field, button) {
   // navigator.clipboard tidak tersedia di http://, jadi pakai cara lama.
-  $('add-command').select();
-  $('add-copy').textContent = document.execCommand('copy') ? 'Tersalin' : 'Tekan Ctrl+C';
+  $(field).select();
+  $(button).textContent = document.execCommand('copy') ? 'Tersalin' : 'Tekan Ctrl+C';
+}
+
+$('add-copy').addEventListener('click', () => copyFrom('add-command', 'add-copy'));
+$('update-copy').addEventListener('click', () => copyFrom('update-command', 'update-copy'));
+
+$('update-open').addEventListener('click', async () => {
+  $('panel-error').textContent = '';
+  try {
+    const { command } = await api('/api/update', { origin: location.origin });
+    $('update-command').value = command;
+    $('update-copy').textContent = 'Salin';
+    $('update').showModal();
+  } catch (err) {
+    $('panel-error').textContent = err.message;
+  }
 });
 
 $('add').addEventListener('close', () => {
