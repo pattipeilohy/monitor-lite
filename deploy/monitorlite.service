@@ -11,6 +11,10 @@ ExecStart=/usr/local/bin/monitorlite --config /etc/monitorlite/config.json
 Restart=on-failure
 RestartSec=10
 
+# Satu-satunya folder yang bisa ditulis: /var/lib/monitorlite (daftar agent di hub)
+StateDirectory=monitorlite
+StateDirectoryMode=0700
+
 # Hardening systemd
 NoNewPrivileges=true
 PrivateTmp=true

@@ -3,3 +3,4 @@ config.json
 .env
 *.token
 *.secret
+agents.json

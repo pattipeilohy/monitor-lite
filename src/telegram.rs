@@ -9,7 +9,7 @@ use tokio::process::Command;
 use crate::config::SecretString;
 
 const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
-const MAX_TELEGRAM_MESSAGE_LEN: usize = 4096;
+pub const MAX_TELEGRAM_MESSAGE_LEN: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum TelegramError {
@@ -142,50 +142,13 @@ impl TelegramClient {
             method
         );
         let body = serde_json::to_string(payload)?;
-        let config_stdin = build_curl_config(&url, &body, self.http_timeout_secs);
-
-        let mut child = Command::new("curl")
-            .args([
-                "--silent",
-                "--show-error",
-                "--no-buffer",
-                "--proto",
-                "=https",
-                "--tlsv1.2",
-                "--config",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(TelegramError::Spawn)?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(config_stdin.as_bytes())
-                .await
-                .map_err(TelegramError::Stdin)?;
-            stdin.shutdown().await.map_err(TelegramError::Stdin)?;
-        }
-
-        let output = tokio::time::timeout(timeout, child.wait_with_output())
+        let (_, stdout) = curl_post(&url, &body, None, timeout)
             .await
-            .map_err(|_| TelegramError::Timeout(timeout))?
-            .map_err(|e| TelegramError::Transport(self.redact(&e.to_string())))?;
+            .map_err(|err| match err {
+                TelegramError::Transport(msg) => TelegramError::Transport(self.redact(&msg)),
+                other => other,
+            })?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let msg = if stderr.trim().is_empty() {
-                format!("exit status {}", output.status)
-            } else {
-                stderr.trim().to_string()
-            };
-            return Err(TelegramError::Transport(self.redact(&msg)));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let parsed: ApiResponse<Resp> = serde_json::from_str(&stdout).map_err(|e| {
             TelegramError::InvalidJson(self.redact(&e.to_string()))
         })?;
@@ -217,15 +180,91 @@ impl TelegramClient {
     }
 }
 
+/// POST JSON lewat `curl --config -`; URL, body, dan token hanya melewati stdin.
+/// Protokol dikunci sesuai skema URL dan redirect tidak diikuti.
+/// Mengembalikan status HTTP dan isi respons.
+pub async fn curl_post(
+    url: &str,
+    body: &str,
+    bearer: Option<&SecretString>,
+    timeout: Duration,
+) -> Result<(u16, String), TelegramError> {
+    let config_stdin = build_curl_config(url, body, bearer, timeout.as_secs());
+    let proto = if url.starts_with("http://") {
+        "=http"
+    } else {
+        "=https"
+    };
+
+    let mut child = Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--no-buffer",
+            "--proto",
+            proto,
+            "--tlsv1.2",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(TelegramError::Spawn)?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(config_stdin.as_bytes())
+            .await
+            .map_err(TelegramError::Stdin)?;
+        stdin.shutdown().await.map_err(TelegramError::Stdin)?;
+    }
+
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| TelegramError::Timeout(timeout))?
+        .map_err(|e| TelegramError::Transport(e.to_string()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(TelegramError::Transport(if stderr.trim().is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr.trim().to_string()
+        }));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .rsplit_once('\n')
+        .and_then(|(text, code)| Some((code.trim().parse().ok()?, text.to_string())))
+        .ok_or_else(|| TelegramError::Transport("missing HTTP status from curl".to_string()))
+}
+
 /// Builds a safe curl config block passed over stdin.
 /// Escapes `\`, `"`, `\n`, and `\r` per curl's config parser rules.
-fn build_curl_config(url: &str, json_body: &str, max_time_secs: u64) -> String {
+fn build_curl_config(
+    url: &str,
+    json_body: &str,
+    bearer: Option<&SecretString>,
+    max_time_secs: u64,
+) -> String {
+    let auth = bearer.map_or_else(String::new, |token| {
+        format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            escape_curl_config_value(token.expose_secret())
+        )
+    });
     let escaped_url = escape_curl_config_value(url);
     let escaped_body = escape_curl_config_value(json_body);
     format!(
         "url = \"{escaped_url}\"\n\
          request = \"POST\"\n\
          header = \"Content-Type: application/json\"\n\
+         {auth}\
+         write-out = \"\\n%{{http_code}}\"\n\
          max-time = {max_time_secs}\n\
          connect-timeout = 10\n\
          data-raw = \"{escaped_body}\"\n"

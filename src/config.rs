@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// A string wrapper for sensitive values (e.g. Telegram bot tokens) that
@@ -54,6 +55,11 @@ pub enum ConfigError {
     InvalidTokenFormat,
     #[error("telegram.allowed_chat_ids must not be empty")]
     EmptyAllowedChats,
+    #[error("failed to read {path}: {source}")]
+    ReadSecretFile {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("invalid {field}: {reason}")]
     Validation { field: &'static str, reason: String },
     #[error("failed to parse TELEGRAM_ALLOWED_CHAT_IDS: {0}")]
@@ -68,6 +74,40 @@ pub struct RawConfig {
     pub monitor: MonitorConfig,
     #[serde(default)]
     pub alerts: AlertsConfig,
+    /// Mode multi-server; bila tidak diisi, server berdiri sendiri.
+    #[serde(default)]
+    pub cluster: Option<RawClusterConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RawClusterConfig {
+    /// Satu-satunya server yang membaca command dari Telegram.
+    Hub {
+        listen: SocketAddr,
+        /// JSON berisi `{"nama_server": "token_agent"}`.
+        agents_file: PathBuf,
+        /// Password panel web; panel mati bila tidak diisi.
+        #[serde(default)]
+        web_password_file: Option<PathBuf>,
+    },
+    /// Menerima command dari hub.
+    Agent { hub_url: String, token_file: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+pub enum ClusterMode {
+    Standalone,
+    Hub {
+        listen: SocketAddr,
+        agents: BTreeMap<String, SecretString>,
+        agents_file: PathBuf,
+        web_password: Option<SecretString>,
+    },
+    Agent {
+        hub_url: String,
+        token: SecretString,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,7 +172,7 @@ impl Default for MonitorConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertsConfig {
     /// CPU usage percentage threshold (0..=100).
@@ -173,6 +213,7 @@ pub struct Config {
     pub telegram: TelegramConfig,
     pub monitor: MonitorConfig,
     pub alerts: AlertsConfig,
+    pub cluster: ClusterMode,
 }
 
 #[derive(Debug, Clone)]
@@ -313,6 +354,9 @@ impl Config {
             },
             monitor: raw.monitor,
             alerts: raw.alerts,
+            cluster: raw
+                .cluster
+                .map_or(Ok(ClusterMode::Standalone), load_cluster)?,
         })
     }
 
@@ -327,6 +371,176 @@ impl Config {
             Some(uid) => self.telegram.allowed_user_ids.contains(&uid),
             None => false,
         }
+    }
+}
+
+fn load_cluster(raw: RawClusterConfig) -> Result<ClusterMode, ConfigError> {
+    match raw {
+        RawClusterConfig::Hub {
+            listen,
+            agents_file,
+            web_password_file,
+        } => {
+            if listen.ip().is_unspecified() {
+                tracing::warn!(
+                    %listen,
+                    "hub listens on all interfaces without TLS; restrict the port with a firewall"
+                );
+            } else if !is_private_ip(listen.ip()) {
+                return Err(ConfigError::Validation {
+                    field: "cluster.listen",
+                    reason: "must not be a public IP; use a VPN/private IP, or 127.0.0.1 behind an HTTPS reverse proxy".to_string(),
+                });
+            }
+            let web_password = match web_password_file {
+                Some(path) => {
+                    let password = read_secret_file(&path)?.trim().to_string();
+                    if password.len() < 16 {
+                        return Err(ConfigError::Validation {
+                            field: "cluster.web_password_file",
+                            reason: "password must be at least 16 characters (try: openssl rand -hex 16)".to_string(),
+                        });
+                    }
+                    Some(SecretString::new(password))
+                }
+                None => None,
+            };
+            // Dengan panel web, berkas ini dibuat saat agent pertama ditambahkan.
+            let agents: BTreeMap<String, String> =
+                if web_password.is_some() && !agents_file.exists() {
+                    BTreeMap::new()
+                } else {
+                    serde_json::from_str(&read_secret_file(&agents_file)?)?
+                };
+            Ok(ClusterMode::Hub {
+                listen,
+                agents: validate_agents(agents)?,
+                agents_file,
+                web_password,
+            })
+        }
+        RawClusterConfig::Agent {
+            hub_url,
+            token_file,
+        } => {
+            let hub_url = validate_hub_url(&hub_url)?;
+            let token = read_secret_file(&token_file)?.trim().to_string();
+            validate_agent_token("cluster.token_file", &token)?;
+            Ok(ClusterMode::Agent {
+                hub_url,
+                token: SecretString::new(token),
+            })
+        }
+    }
+}
+
+fn read_secret_file(path: &Path) -> Result<String, ConfigError> {
+    warn_if_insecure_permissions(path);
+    fs::read_to_string(path).map_err(|source| ConfigError::ReadSecretFile {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn validate_agents(
+    agents: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, SecretString>, ConfigError> {
+    let mut names = HashSet::new();
+    let mut tokens = HashSet::new();
+    for (name, token) in &agents {
+        validate_server_name("cluster.agents_file", name)?;
+        validate_agent_token("cluster.agents_file", token)?;
+        if !names.insert(name.to_ascii_lowercase()) || !tokens.insert(token.as_str()) {
+            return Err(ConfigError::Validation {
+                field: "cluster.agents_file",
+                reason: format!("agent {name:?} reuses another agent's name or token"),
+            });
+        }
+    }
+    Ok(agents
+        .into_iter()
+        .map(|(name, token)| (name, SecretString::new(token)))
+        .collect())
+}
+
+/// Nama server dipakai sebagai argumen command, jadi tidak boleh mengandung spasi.
+pub fn validate_server_name(field: &'static str, name: &str) -> Result<(), ConfigError> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && !name.eq_ignore_ascii_case("all")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if valid {
+        return Ok(());
+    }
+    Err(ConfigError::Validation {
+        field,
+        reason: format!(
+            "server name {name:?} must be 1-64 characters of A-Z a-z 0-9 . _ - and not \"all\""
+        ),
+    })
+}
+
+fn validate_agent_token(field: &'static str, token: &str) -> Result<(), ConfigError> {
+    if (32..=256).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Ok(());
+    }
+    Err(ConfigError::Validation {
+        field,
+        reason: "agent token must be 32-256 characters of A-Z a-z 0-9 _ - (try: openssl rand -hex 32)"
+            .to_string(),
+    })
+}
+
+/// HTTPS boleh ke mana saja; HTTP polos hanya ke IP privat/VPN karena command
+/// `/stop` dan token agent melewatinya.
+pub fn validate_hub_url(url: &str) -> Result<String, ConfigError> {
+    let invalid = |reason: &str| ConfigError::Validation {
+        field: "cluster.hub_url",
+        reason: reason.to_string(),
+    };
+    let url = url.trim().trim_end_matches('/');
+    if !url
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~:/[]%".contains(&b))
+    {
+        return Err(invalid("contains unsupported characters"));
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        if rest.is_empty() || rest.starts_with(['/', ':']) {
+            return Err(invalid("missing host"));
+        }
+        return Ok(url.to_string());
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err(invalid("must start with https:// or http://"));
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let ip = authority
+        .parse::<SocketAddr>()
+        .map(|a| a.ip())
+        .or_else(|_| authority.trim_matches(['[', ']']).parse::<IpAddr>());
+    match ip {
+        Ok(ip) if is_private_ip(ip) => Ok(url.to_string()),
+        _ => Err(invalid(
+            "plain http:// is only allowed to a private/VPN IP address; use https://",
+        )),
+    }
+}
+
+/// Loopback, LAN, dan CGNAT 100.64.0.0/10 (dipakai Tailscale).
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
     }
 }
 
@@ -378,11 +592,11 @@ fn parse_i64_list(raw: &str) -> Result<HashSet<i64>, ConfigError> {
 fn warn_if_insecure_permissions(path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
+        if mode & 0o037 != 0 {
             tracing::warn!(
                 path = %path.display(),
                 mode = format!("{:o}", mode & 0o777),
-                "bot_token_file is accessible by group/others; recommend chmod 600"
+                "secret file is too permissive; recommend chmod 640 or 600"
             );
         }
     }
@@ -450,6 +664,63 @@ mod tests {
     }
 
     #[test]
+    fn hub_url_requires_https_outside_private_network() {
+        for ok in [
+            "https://hub.example.com/",
+            "https://hub.example.com/monitor",
+            "http://10.8.0.1:8787",
+            "http://100.100.1.2:8787",
+            "http://[fd00::1]:8787",
+        ] {
+            assert!(validate_hub_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://8.8.8.8:8787",
+            "http://hub.example.com",
+            "http://10.0.0.1@evil.com",
+            "ftp://10.0.0.1",
+            "https://",
+            "https://a b",
+        ] {
+            assert!(validate_hub_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn agents_must_have_unique_valid_names_and_tokens() {
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        let check = |list: &[(&str, &str)]| {
+            validate_agents(
+                list.iter()
+                    .map(|(n, t)| (n.to_string(), t.to_string()))
+                    .collect(),
+            )
+            .is_ok()
+        };
+        assert!(check(&[("web1", &a), ("db1", &b)]));
+        assert!(!check(&[("web1", &a), ("db1", &a)]));
+        assert!(!check(&[("web1", &a), ("WEB1", &b)]));
+        assert!(!check(&[("web 1", &a)]));
+        assert!(!check(&[("all", &a)]));
+        assert!(!check(&[("web1", "pendek")]));
+    }
+
+    #[test]
+    fn parses_cluster_section() {
+        let parse = |s: &str| serde_json::from_str::<RawClusterConfig>(s);
+        assert!(
+            parse(r#"{"mode":"hub","listen":"10.8.0.1:8787","agents_file":"/a.json"}"#).is_ok()
+        );
+        assert!(
+            parse(r#"{"mode":"agent","hub_url":"https://h","token_file":"/a.token"}"#).is_ok()
+        );
+        assert!(parse(r#"{"mode":"agent","hub_url":"https://h"}"#).is_err());
+        assert!(
+            parse(r#"{"mode":"agent","hub_url":"https://h","token_file":"/a","typo":1}"#).is_err()
+        );
+    }
+
+    #[test]
     fn authorization_checks_chat_and_optional_user() {
         let mut allowed_chat_ids = HashSet::new();
         allowed_chat_ids.insert(-100123);
@@ -469,6 +740,7 @@ mod tests {
             },
             monitor: MonitorConfig::default(),
             alerts: AlertsConfig::default(),
+            cluster: ClusterMode::Standalone,
         };
 
         assert!(cfg.is_authorized(-100123, Some(42)));

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MonitorLite</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main id="login" hidden>
+  <form id="login-form">
+    <h1>MonitorLite</h1>
+    <label for="password">Password panel</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button class="primary">Masuk</button>
+    <p class="error" id="login-error" role="alert"></p>
+  </form>
+</main>
+
+<main id="panel" hidden>
+  <header>
+    <div>
+      <h1>MonitorLite</h1>
+      <p id="summary" class="muted" aria-live="polite">Memuat…</p>
+    </div>
+    <div class="actions">
+      <button id="add-open" class="primary">Tambah server</button>
+      <button id="logout">Keluar</button>
+    </div>
+  </header>
+  <p class="error" id="panel-error" role="alert"></p>
+  <ul id="servers"></ul>
+</main>
+
+<dialog id="add">
+  <h2>Tambah server</h2>
+  <form id="add-form">
+    <label for="add-name">Nama server</label>
+    <input id="add-name" required maxlength="64" pattern="[A-Za-z0-9._\-]+" placeholder="web1" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <p class="muted">Huruf, angka, titik, garis bawah, dan tanda hubung.</p>
+    <p class="error" id="add-error" role="alert"></p>
+    <div class="actions">
+      <button class="primary">Buat perintah</button>
+      <button type="button" data-close>Batal</button>
+    </div>
+  </form>
+  <div id="add-result" hidden>
+    <p>Jalankan di server <strong id="add-target"></strong>:</p>
+    <textarea id="add-command" readonly rows="3" aria-label="Perintah pemasangan"></textarea>
+    <p class="muted">Berlaku 15 menit. Jangan dibagikan, karena perintah ini memuat akses ke token bot.</p>
+    <p id="add-status" aria-live="polite"></p>
+    <div class="actions">
+      <button id="add-copy" class="primary">Salin</button>
+      <button type="button" data-close>Tutup</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="detail">
+  <h2 id="detail-name"></h2>
+  <div class="tabs" id="detail-views">
+    <button data-view="services">Service</button>
+    <button data-view="top">Proses</button>
+    <button data-view="disk">Disk</button>
+    <button data-view="net">Jaringan</button>
+    <button data-view="alerts">Alert</button>
+  </div>
+  <pre id="detail-output" tabindex="0" aria-live="polite"></pre>
+  <p class="error" id="detail-error" role="alert"></p>
+  <div class="actions">
+    <button data-close>Tutup</button>
+    <button id="detail-remove" class="danger">Hapus dari daftar</button>
+  </div>
+</dialog>
+</body>
+</html>

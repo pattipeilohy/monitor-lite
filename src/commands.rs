@@ -30,6 +30,9 @@ pub enum Command {
     Network,
     Top,
     Services,
+    /// Ringkasan satu baris, dipakai hub untuk `/status` semua server.
+    Summary,
+    Servers,
     Stop { target: String, force: bool },
     Uptime,
     Alerts,
@@ -37,23 +40,30 @@ pub enum Command {
     Unknown,
 }
 
+/// Memisahkan `/cmd@bot arg...` menjadi command huruf kecil tanpa `@bot` dan argumennya.
+/// `None` bila teks bukan command.
+pub fn split_command(text: &str) -> Option<(String, &str)> {
+    let trimmed = text.trim();
+    let (first_token, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    if !first_token.starts_with('/') {
+        return None;
+    }
+    let cmd = first_token
+        .split_once('@')
+        .map_or(first_token, |(base, _)| base)
+        .to_ascii_lowercase();
+    Some((cmd, rest))
+}
+
 impl Command {
     /// Parses a Telegram message text into a strict allowlisted command.
     /// Supports `@botname` suffixes (e.g. `/status@MyServerBot`).
     /// Returns `None` if the text is not a command (does not start with `/`).
     pub fn parse(text: &str) -> Option<Self> {
-        let trimmed = text.trim();
-        let (first_token, rest) = match trimmed.find(char::is_whitespace) {
-            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
-            None => (trimmed, ""),
-        };
-        if !first_token.starts_with('/') {
-            return None;
-        }
-        let cmd = first_token
-            .split_once('@')
-            .map_or(first_token, |(base, _)| base)
-            .to_ascii_lowercase();
+        let (cmd, rest) = split_command(text)?;
 
         Some(match cmd.as_str() {
             "/start" | "/help" => Self::Help,
@@ -64,6 +74,8 @@ impl Command {
             "/net" | "/network" => Self::Network,
             "/top" => Self::Top,
             "/services" | "/apps" => Self::Services,
+            "/summary" => Self::Summary,
+            "/servers" => Self::Servers,
             "/stop" => Self::Stop {
                 target: rest.to_string(),
                 force: false,
@@ -97,6 +109,19 @@ pub async fn handle_command(
                 Err(err) => format_error("status", &err.to_string()),
             }
         }
+        Command::Summary => {
+            match metrics::collect_snapshot(server_name, mounts, CPU_COMMAND_SAMPLE_WINDOW).await {
+                Ok(snap) => format_summary_html(&snap, alert_states.iter().any(|s| s.in_alert)),
+                Err(_) => format!(
+                    "⚠️ <b>{}</b> — gagal membaca metrik",
+                    escape_html(server_name)
+                ),
+            }
+        }
+        Command::Servers => format!(
+            "🖥 <b>{}</b> — mode multi-server tidak aktif di server ini.",
+            escape_html(server_name)
+        ),
         Command::Cpu => {
             let cpu = metrics::sample_cpu_percent(CPU_COMMAND_SAMPLE_WINDOW).await;
             let load = metrics::read_load_average();
@@ -170,6 +195,26 @@ pub fn format_help(server_name: &str) -> String {
          /help — Tampilkan pesan ini",
         escape_html(server_name)
     )
+}
+
+/// Ringkasan satu baris; disk yang ditampilkan adalah mount yang paling penuh.
+fn format_summary_html(snap: &Snapshot, in_alert: bool) -> String {
+    let mut out = format!(
+        "{} <b>{}</b> — CPU {:.0}% | RAM {:.0}%",
+        if in_alert { "🚨" } else { "🟢" },
+        escape_html(&snap.server_name),
+        snap.cpu_percent,
+        snap.memory.used_percent()
+    );
+    if let Some(d) = snap
+        .disks
+        .iter()
+        .max_by(|a, b| a.used_percent().total_cmp(&b.used_percent()))
+    {
+        let _ = write!(out, " | Disk {} {:.0}%", escape_html(&d.mount), d.used_percent());
+    }
+    let _ = write!(out, " | up {}", format_duration(snap.uptime_secs));
+    out
 }
 
 pub fn format_snapshot_html(snap: &Snapshot) -> String {
